@@ -5303,8 +5303,11 @@ done_idx:
 	p++;
 
 done_all:
-	if(pte!=NULL && pte->init_param)
-		pte->init_param(e, pte->iparam);
+	if(pte!=NULL && pte->init_param && pte->init_param(e, pte->iparam)<0)
+	{
+		LM_ERR("invalid usage of pvar \"%.*s\"\n", pvname.len, pvname.s);
+		return NULL;
+	}
 	return p;
 
 error:

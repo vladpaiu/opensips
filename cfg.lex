@@ -147,6 +147,7 @@ XLOG_LEVEL		"xlog_level"
 XLOG			"xlog"
 SYNC_TOKEN      "sync"
 ASYNC_TOKEN     "async"
+ASYNC_GROUP_TOKEN "async_group"
 LAUNCH_TOKEN    "launch"
 PPTOK_LINE      "__OSSPP_LINE__"
 PPTOK_FILEBEG   "__OSSPP_FILEBEGIN__"
@@ -422,6 +423,8 @@ SPACE		[ ]
 									return SYNC_TOKEN;}
 <INITIAL>{ASYNC_TOKEN}		{ count(); yylval.strval=yytext;
 									return ASYNC_TOKEN;}
+<INITIAL>{ASYNC_GROUP_TOKEN}	{ count(); yylval.strval=yytext;
+									return ASYNC_GROUP_TOKEN;}
 <INITIAL>{LAUNCH_TOKEN}		{ count(); yylval.strval=yytext;
 									return LAUNCH_TOKEN;}
 

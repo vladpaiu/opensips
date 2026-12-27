@@ -74,6 +74,110 @@ route [resume_credit]
 > * **all changes in current SIP message**
 
 
+## async_group() statement
+
+The **async_group()** statement starts several asynchronous functions at the same time, on behalf of the same SIP message, and resumes the script only once, after **all** of them are completed. It is useful when a routing decision needs several independent results: instead of adding up the duration of each operation (as when chaining **async()** calls), the script waits only for the slowest one.
+
+It has the same requirements as **async()**: the [**TM**](../../modules/tm/README.md) module must be loaded and the transaction is automatically created, if necessary.
+
+### Script syntax and usage
+
+```opensips
+
+async_group(resume_route [,timeout]) {
+    blocking_function1(...);
+    blocking_function2(...);
+    ...
+}
+
+```
+
+* *resume_route* - a [simple route](Script-Routes.md#route), to be run once, after all the functions are completed. As for **async()**, the current route ends here and any code placed after the **async_group()** block is ignored.
+* *timeout* - optional, how long to wait for the whole group, in **seconds** (the same unit as for **async()**). The functions not completed in time are forced to complete, with failure.
+
+The functions are the ones available for **async()**. They are started in the given order and they may complete in any order.
+
+```opensips
+
+route[CHECK_CALL] {
+    # initial INVITE, with SDP
+    async_group(DECIDE, 2) {
+        sql_query("SELECT status FROM accounts WHERE id='$(avp(id){s.escape.common})'", "$avp(status)");
+        rtpengine_offer();
+        rest_get("$avp(url)", $avp(body), , $avp(code));
+    }
+}
+
+route[DECIDE] {
+    # a function failed or was too slow, or the HTTP server returned an error
+    if ($async_group_result(status) != "complete" || $avp(code) != 200) {
+        rtpengine_delete();
+        t_reply(503, "Service Unavailable");
+        exit;
+    }
+    # the query was successful, but there is no such account
+    if ($async_group_result(0.rc) == -2) {
+        rtpengine_delete();
+        t_reply(403, "Forbidden");
+        exit;
+    }
+    ...
+    # the relay also fails if the call was canceled in the meantime
+    if (!t_relay())
+        rtpengine_delete();
+    exit;
+}
+
+```
+
+The results are available in the *resume_route*, via the [**$async_group_result**](../../modules/tm/README.md#async_group_resultname) variable:
+
+* **$async_group_result(status)** - the outcome of the whole group:
+  * *complete* - all the functions were successful.
+  * *failed* - all the functions were completed, but at least one of them failed.
+  * *deadline* - at least one of the functions was not completed in time.
+  * *error* - the group could not be started at all.
+* **$async_group_result(N.rc)** - the return code of the N-th function of the group, starting with 0, in the order used in the script. If there is no such function, an error is logged and the value is -1.
+
+The **$rc** variable is 1 if the status is *complete* and -1 otherwise.
+
+A function failed if its return code is negative, with a single exception: the -2 returned by *sql_query()* and *sql_query_one()* when the query was successful, but there are no rows to return (always the case for INSERT, UPDATE or DELETE). Such a query does not change the status of the group, but its return code is still -2. Also, keep in mind that *rest_get()* is successful no matter the HTTP status code of the response, so check the code too.
+
+> [!IMPORTANT]
+> * the output parameters of the functions must be **$avp** variables, a different one for each output. Any other type of variable is rejected when loading the script.
+> * the functions must not depend on each other's results, as all of them are started before any result is available.
+> * the changes done by the functions over the SIP message (like the new SDP set by *rtpengine_offer()*) are preserved.
+> * a CANCEL received in the meantime does not prevent the *resume_route* from running, exactly as for **async()**. See *t_was_cancelled()*.
+> * when used for a SIP reply, the **$avp** variables set by the *onreply_route* before the group are available in the *resume_route* only if [onreply_avp_mode](../../modules/tm/README.md#onreply_avp_mode-integer) is enabled, exactly as for **async()**. The ones set by the functions of the group are always available.
+
+### HTTP headers and TLS domains
+
+The *rest_append_hf()* and *rest_init_client_tls()* functions of the [rest_client](../../modules/rest_client/README.md) module only prepare the next HTTP request. In order to have them applied to the proper request, place them inside the group, right before the function they are for:
+
+```opensips
+
+async_group(DECIDE, 2) {
+    rest_append_hf("X-Api-Key: key1");
+    rest_get("$avp(url1)", $avp(body1), , $avp(code1));
+
+    rest_append_hf("X-Api-Key: key2");
+    rest_get("$avp(url2)", $avp(body2), , $avp(code2));
+}
+
+```
+
+As they are not asynchronous functions, they are not counted by **$async_group_result(N.rc)**: in this example, *0.rc* and *1.rc* are the return codes of the two *rest_get()*. No other regular functions are accepted inside a group. If called before the group, they are applied only to its first HTTP request.
+
+### Limitations
+
+* the OpenSIPS worker is free to handle other traffic while waiting only for the groups started from *request_route* or from the *onreply_route* blocks armed with *t_on_reply()*. In any other route (like *failure_route*, *branch_route* or the global *onreply_route*) and for the end-to-end ACKs, the functions still run in parallel, but the worker waits for them. Here, the functions waiting for an event, like *wait_for_event()*, always fail.
+* *rtpengine_offer()* and *rtpengine_answer()* - only one of them may be used in a group. The same goes for *cgrates_auth()* and *cgrates_cmd()*.
+* *ldap_search()*, *aka_www_challenge()* and *aka_proxy_challenge()* cannot be used in a group.
+* the timeout has no effect for the functions without support for timeouts (an error is logged when starting them), nor for the ones with their own timeout, like *wait_for_event()*.
+* as with **async()**, some functions may block while connecting to their server. It is better to have them (like *rest_get()*) as last in the group, so that the others are already in progress.
+* a group needs a connection / transfer for each of its functions, so consider increasing limits like [db_max_async_connections](Script-CoreParameters.md) or *max_async_transfers* (rest_client module).
+
+
 ## launch() statement
 
 The **launch()** statement of the OpenSIPS script can be used in situations where the script writer needs to perform blocking I/O, but does not depend on the result of this operation in order to continue the current SIP routing decision flow. Some example scenarios:
@@ -186,5 +290,7 @@ Since the **async** operations are tightly coupled with the transactional engine
 
 * request_route
 * onreply_route
+
+If a SIP reply has both a per branch and a global *onreply_route* (see [t_on_reply()](Script-Routes.md#onreply_route)) and the per branch one starts an async operation, the global one is run only after the *resume_route*.
 
 On the other hand, the **launch** statement should work from **any route**, as it is not dependent on the underlying SIP transaction.

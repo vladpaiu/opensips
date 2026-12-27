@@ -131,6 +131,7 @@
 extern int yylex();
 static void yyerror(char* s);
 static void yyerrorf(char* fmt, ...);
+static struct action *mk_async_group_func(char *name, int no_params);
 static char* tmp;
 static int i_tmp, rc;
 static struct socket_id* lst_tmp;
@@ -410,6 +411,7 @@ extern int cfg_parse_only_routes;
 %token DISABLE_503_TRANSLATION
 %token SYNC_TOKEN
 %token ASYNC_TOKEN
+%token ASYNC_GROUP_TOKEN
 %token LAUNCH_TOKEN
 %token AUTO_SCALING_PROFILE
 %token AUTO_SCALING_CYCLE
@@ -495,6 +497,7 @@ extern int cfg_parse_only_routes;
 %type <expr> exp exp_elem exp_cond assignexp /*, condition*/
 %type <action> action actions brk_action brk_actions cmd if_cmd stm brk_stm
 %type <action> exp_stm assign_cmd while_cmd foreach_cmd async_func brk_if_cmd
+%type <action> async_group_cmd async_group_items async_group_func
 %type <action> switch_cmd switch_stm case_stms case_stm default_stm
 %type <intval> func_param
 %type <ipaddr> ipv4 ipv6 ipv6addr ip
@@ -1804,6 +1807,14 @@ route_name:  ID {
 		|STRING {
 				$$ = $1;
 		}
+		| ASYNC_GROUP_TOKEN {
+				/* not a reserved word when it comes to naming a route */
+				if (($$=pkg_malloc(sizeof("async_group")))==0) {
+					yyerror("cfg. parser: out of memory.\n");
+					YYABORT;
+				}
+				strcpy($$, "async_group");
+		}
 ;
 
 route_name_var: route_name {
@@ -2158,6 +2169,7 @@ brk_actions:	brk_actions brk_action	{$$=append_action($1, $2); }
 	;
 
 action:		cmd SEMICOLON {$$=$1;}
+		| async_group_cmd {$$=$1;}
 		| if_cmd {$$=$1;}
 		| while_cmd {$$=$1;}
 		| foreach_cmd {$$=$1;}
@@ -2169,6 +2181,7 @@ action:		cmd SEMICOLON {$$=$1;}
 
 brk_action: BREAK SEMICOLON { mk_action0($$, BREAK_T);}
 		| cmd SEMICOLON {$$=$1;}
+		| async_group_cmd {$$=$1;}
 		| brk_if_cmd {$$=$1;}
 		| while_cmd {$$=$1;}
 		| foreach_cmd {$$=$1;}
@@ -2494,6 +2507,48 @@ async_func: ID LPAREN RPAREN {
 			}
 	;
 
+async_group_func: ID LPAREN RPAREN { $$=mk_async_group_func($1, 0); }
+			| ID LPAREN func_param RPAREN {
+				$$=mk_async_group_func($1, $3);
+			}
+			| ID LPAREN error RPAREN {
+				$$=0;
+				yyerrorf("bad arguments for command <%s>", $1);
+			}
+			| ID error {
+				$$=0;
+				yyerrorf("bare word <%s> found, command calls need '()'", $1);
+			}
+	;
+
+async_group_items: async_group_func SEMICOLON { $$=$1; }
+			| async_group_items async_group_func SEMICOLON {
+				$$=append_action($1, $2);
+			}
+	;
+
+async_group_cmd: ASYNC_GROUP_TOKEN LPAREN route_name RPAREN
+			LBRACE async_group_items RBRACE {
+				if (async_group_check($6, &tstr)<0)
+					yyerrorf("%.*s", tstr.len, tstr.s);
+				rt_ref = ref_script_route_by_name( $3, sroutes->request,
+					RT_NO, REQUEST_ROUTE, 0);
+				if (rt_ref==NULL) yyerror("fail to create route reference");
+				mk_action2($$, ASYNC_GROUP_T, ACTIONS_ST, ROUTE_REF_ST,
+						$6, (void*)rt_ref);
+			}
+			| ASYNC_GROUP_TOKEN LPAREN route_name COMMA NUMBER RPAREN
+			LBRACE async_group_items RBRACE {
+				if (async_group_check($8, &tstr)<0)
+					yyerrorf("%.*s", tstr.len, tstr.s);
+				rt_ref = ref_script_route_by_name( $3, sroutes->request,
+					RT_NO, REQUEST_ROUTE, 0);
+				if (rt_ref==NULL) yyerror("fail to create route reference");
+				mk_action3($$, ASYNC_GROUP_T, ACTIONS_ST, ROUTE_REF_ST,
+						NUMBER_ST, $8, (void*)rt_ref, (void*)(long)$5);
+			}
+	;
+
 return_param: script_var { sr_tmp.rspec = $1; $$ = mk_script_return(SCRIPT_ROUTE_RET_VAR);}
 		| snumber { sr_tmp.rint = $1; $$ = mk_script_return(SCRIPT_ROUTE_RET_INT);}
 		| STRING { sr_tmp.rstr.s = $1; sr_tmp.rstr.len = strlen($1);
@@ -2732,6 +2787,52 @@ static inline void ALLOW_UNUSED warn(char* s)
 {
 	LM_WARN("warning in config file %s, line %d, column %d-%d: %s\n",
 			get_cfg_file_name, line, startcolumn, column, s);
+}
+
+/* builds the action for a function used in an async_group(): an async one or a
+ * regular one, preparing the next async function */
+static struct action *mk_async_group_func(char *name, int no_params)
+{
+	const acmd_export_t *acmd;
+	const cmd_export_t *cmd = NULL;
+	struct action *a;
+	int rc;
+
+	acmd = find_mod_acmd_export_t(name);
+	if (acmd) {
+		rc = check_acmd_call_params(acmd, elems, no_params);
+	} else {
+		if (async_group_is_setup(name))
+			cmd = find_cmd_export_t(name, rt);
+		if (!cmd) {
+			yyerrorf("unknown async command <%s>, missing loadmodule?", name);
+			return NULL;
+		}
+		rc = check_cmd_call_params(cmd, elems, no_params);
+	}
+
+	switch (rc) {
+	case -1:
+		yyerrorf("too few parameters for command <%s>", name);
+		return NULL;
+	case -2:
+		yyerrorf("too many parameters for command <%s>", name);
+		return NULL;
+	case -3:
+		yyerrorf("mandatory parameter omitted for command <%s>", name);
+		return NULL;
+	}
+
+	if (acmd) {
+		elems[0].type = ACMD_ST;
+		elems[0].u.data_const = acmd;
+	} else {
+		elems[0].type = CMD_ST;
+		elems[0].u.data_const = cmd;
+	}
+	mk_action_(a, acmd ? AMODULE_T : CMD_T, no_params+1, elems);
+
+	return a;
 }
 
 static void yyerror(char* s)

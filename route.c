@@ -1502,6 +1502,30 @@ static int fix_actions(struct action* a)
 					t->elem[2].type = NOSUBTYPE;
 				}
 				break;
+			case ASYNC_GROUP_T:
+				if (async_group_start_f==NULL) {
+					LM_ERR("async_group() used, but the 'tm' module is "
+						"not loaded\n");
+					ret = E_CFG;
+					goto error;
+				}
+				if (t->elem[0].type!=ACTIONS_ST || t->elem[0].u.data==NULL ||
+				t->elem[1].type!=ROUTE_REF_ST || t->elem[1].u.data==NULL) {
+					LM_CRIT("BUG in async_group() expression\n");
+					ret = E_BUG;
+					goto error;
+				}
+				if ((ret=fix_actions((struct action*)t->elem[0].u.data))<0)
+					return ret;
+				rt_ref = (struct script_route_ref*)(t->elem[1].u.data);
+				if (update_script_route_ref( rt_ref ) !=0 ||
+				!ref_script_route_is_valid( rt_ref )) {
+					LM_ERR("async_group resume route [%s] is not defined\n",
+						rt_ref->name.s);
+					ret = E_CFG;
+					goto error;
+				}
+				break;
 			case AMODULE_T:
 				acmd = (const acmd_export_t*)t->elem[0].u.data_const;
 				LM_DBG("fixing async %s, %s:%d\n", acmd->name, t->file, t->line);
@@ -1760,6 +1784,10 @@ static int check_actions(struct action *a, int r_type)
 							r_type);
 					if (n!=0) goto error;
 				}
+				break;
+			case ASYNC_GROUP_T:
+				if (check_actions((struct action*)a->elem[0].u.data, r_type)!=0)
+					goto error;
 				break;
 			case CMD_T:
 				/* do check :D */

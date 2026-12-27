@@ -1825,6 +1825,25 @@ transaction. If there is no current transaction,  NULL value is
 returned.
 
 
+#### $async_group_result(name)
+
+
+*$async_group_result(name)* - the results of an
+[async_group()](../../docs/manual/Script-Async.md#async_group-statement)
+statement. It is available only in the resume route of the group (and in the
+routes called from there), otherwise NULL value is returned. The variable is
+read-only, the name is mandatory and the accepted names are:
+
+
+- *status* - the outcome of the whole group: "complete" if
+all the functions were successful, "failed" if all of them were completed, but
+at least one of them failed, "deadline" if at least one of them was not
+completed in time, or "error" if the group could not be started.
+- *N.rc* - the return code of the N-th function of the
+group, starting with 0. If there is no such function, an error is logged and
+the value is -1.
+
+
 #### $T_branch_last_reply_code
 
 

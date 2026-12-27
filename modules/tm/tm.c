@@ -450,6 +450,9 @@ static const pv_export_t mod_items[] = {
 	{ str_const_init("T_id"),
 		906, pv_get_t_id, NULL,
 		NULL, NULL, NULL, 0 },
+	{ str_const_init("async_group_result"),
+		918, pv_get_async_group, NULL,
+		pv_parse_async_group_name, NULL, pv_check_async_group_name, 0 },
 	{ str_const_init("T_branch_last_reply_code"),
 		907, pv_get_tm_branch_reply_code, NULL,
 		NULL, pv_parse_index, NULL, 0 },
@@ -1023,6 +1026,11 @@ static int mod_init(void)
 
 	if ( register_async_script_handlers( t_handle_async, t_resume_async )<0 ) {
 		LM_ERR("failed to register async handler to core \n");
+		return -1;
+	}
+
+	if ( register_async_group_handler( t_handle_async_group )<0 ) {
+		LM_ERR("failed to register async group handler to core \n");
 		return -1;
 	}
 

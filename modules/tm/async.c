@@ -34,43 +34,16 @@
 #include "t_lookup.h"
 #include "t_msgbuilder.h"
 #include "t_cancel.h"
+#include "async.h"
 
-
-typedef struct _async_tm_ctx {
-	/* generic async context - MUST BE FIRST */
-	async_ctx  async;
-	profiling_ctx_t parent_ctx;
-	int parent_ctx_set;
-	/* the script route to be used to continue after the resume function;
-	 * this is a reference in shm mem, that needs separated free */
-	struct script_route_ref *resume_route;
-	/* the type of the route where the suspend was done */
-	int route_type;
-	/* the processing context for the handled message */
-	context_p msg_ctx;
-	/* the transaction for the handled message */
-	struct cell *t;
-
-	enum kill_reason kr;
-
-	/* the transaction that was cancelled by this message */
-	struct cell *cancelled_t;
-	/* e2e ACK */
-	struct cell *e2eack_t;
-
-	/* reply related things */
-	struct sip_msg *reply;
-	int reply_length;
-	int branch;
-
-} async_tm_ctx;
 
 extern int return_code; /* from action.c, return code */
 extern int _tm_branch_index; /* TM branch index */
 
+async_tm_ctx *async_suspended_reply = NULL;
 
 
-static inline void run_resume_route( struct script_route_ref * resume_route,
+void run_resume_route( struct script_route_ref * resume_route,
 							struct sip_msg *msg, int run_post_cb)
 {
 	/* run the resume route and if it ends the msg handling (no other aysnc
@@ -80,20 +53,107 @@ static inline void run_resume_route( struct script_route_ref * resume_route,
 			exec_post_req_cb(msg);
 }
 
+/* Builds the request saved in transaction and switches the worker to the
+ * environment of the suspended request.
+ * Returns 0 on success; on error, nothing is changed */
+int async_enter_request(async_tm_ctx *ctx, struct sip_msg *faked_req,
+													struct async_req_env *env)
+{
+	static struct ua_client uac;
+	struct cell *t = ctx->t;
+
+	/* prepare for resume route, by filling in a phony UAC structure to
+	 * trigger the inheritance of the branch specific values */
+	uac.br_flags = getb0flags( t->uas.request ) ;
+	uac.uri = *GET_RURI( t->uas.request );
+	uac.duri = t->uas.request->dst_uri;
+	uac.path_vec = t->uas.request->path_vec;
+	uac.adv_address = t->uas.request->set_global_address;
+	uac.adv_port = t->uas.request->set_global_port;
+	if (!fake_req( faked_req /* the fake msg to be built*/,
+		t->uas.request, /* the template msg saved in transaction */
+		&t->uas, /*the UAS side of the transaction*/
+		&uac /* the fake UAC */)
+	) {
+		LM_ERR("fake_req failed\n");
+		return -1;
+	}
+
+	/* enviroment setting */
+	set_global_context(ctx->msg_ctx);
+	env->t = get_t();
+	env->e2eack_t = get_e2eack_t();
+	env->cancelled_t = get_cancelled_t();
+	/* fake transaction */
+	set_t( t );
+	set_cancelled_t(ctx->cancelled_t);
+	set_e2eack_t(ctx->e2eack_t);
+	reset_kr();
+	set_kr(ctx->kr);
+	/* make available the avp list from transaction */
+	env->avps = set_avp_list( &t->user_avps );
+	/* set default send address to the saved value */
+	env->si = bind_address;
+	bind_address =
+		t->nr_of_outgoings ? TM_BRANCH( t, 0).request.dst.send_sock : NULL;
+
+	return 0;
+}
+
+/* Reverts async_enter_request() */
+void async_leave_request(struct cell *t, struct sip_msg *faked_req,
+													struct async_req_env *env)
+{
+	/* restore original environment */
+	set_t(env->t);
+	set_cancelled_t(env->cancelled_t);
+	set_e2eack_t(env->e2eack_t);
+	/* restore original avp list */
+	set_avp_list( env->avps );
+	bind_address = env->si;
+
+	free_faked_req( faked_req, t);
+	set_global_context(NULL);
+}
+
+/* Runs the resume route of a suspended request */
+void async_run_request_route(async_tm_ctx *ctx, struct sip_msg *faked_req)
+{
+	int route;
+
+	/* run the resume_route (some type as the original one) */
+	if (!ref_script_route_check_and_update(ctx->resume_route)) {
+		LM_ERR("resume route [%s] not present in cfg anymore\n",
+			ctx->resume_route->name.s);
+	} else {
+		swap_route_type(route, ctx->route_type);
+		if (ctx->parent_ctx_set)
+			profiling_set_ctx(&ctx->parent_ctx);
+		run_resume_route( ctx->resume_route, faked_req, 1);
+		set_route_type(route);
+	}
+}
+
+/* Frees the processing ctx if still set, after running the resume route
+ * NOTE: it may become null if inside the run_resume_route
+ * another async jump was made (and context attached again
+ * to transaction) */
+void async_free_processing_ctx(void)
+{
+	if (current_processing_ctx) {
+		context_destroy(CONTEXT_GLOBAL, current_processing_ctx);
+		pkg_free(current_processing_ctx);
+	}
+}
+
 int t_resume_async_request(int fd, void*param, int was_timeout)
 {
 	static struct sip_msg faked_req;
-	static struct ua_client uac;
 	async_tm_ctx *ctx = (async_tm_ctx *)param;
-	struct cell *backup_t;
-	struct cell *backup_cancelled_t;
-	struct cell *backup_e2eack_t;
-	struct usr_avp **backup_list;
-	const struct socket_info* backup_si;
+	struct async_req_env env;
 	struct cell *t= ctx->t;
-	int route;
 
-	/* check the marker t==NULL indicating that this resume 
+	/* check the marker t==NULL indicating that this resume
 	 * makes no sense anymore and it should be discarded. This may happen
 	 * when a async start failed and it was handled in sync mode, but
 	 * some resume jobs were left set */
@@ -107,41 +167,8 @@ int t_resume_async_request(int fd, void*param, int was_timeout)
 	else
 		LM_DBG("resuming request without a fd, transaction %p \n", t);
 
-
-	/* prepare for resume route, by filling in a phony UAC structure to
-	 * trigger the inheritance of the branch specific values */
-	uac.br_flags = getb0flags( t->uas.request ) ;
-	uac.uri = *GET_RURI( t->uas.request );
-	uac.duri = t->uas.request->dst_uri;
-	uac.path_vec = t->uas.request->path_vec;
-	uac.adv_address = t->uas.request->set_global_address;
-	uac.adv_port = t->uas.request->set_global_port;
-	if (!fake_req( &faked_req /* the fake msg to be built*/,
-		t->uas.request, /* the template msg saved in transaction */
-		&t->uas, /*the UAS side of the transaction*/
-		&uac /* the fake UAC */)
-	) {
-		LM_ERR("fake_req failed\n");
+	if (async_enter_request( ctx, &faked_req, &env) < 0)
 		return 0;
-	}
-
-	/* enviroment setting */
-	set_global_context(ctx->msg_ctx);
-	backup_t = get_t();
-	backup_e2eack_t = get_e2eack_t();
-	backup_cancelled_t = get_cancelled_t();
-	/* fake transaction */
-	set_t( t );
-	set_cancelled_t(ctx->cancelled_t);
-	set_e2eack_t(ctx->e2eack_t);
-	reset_kr();
-	set_kr(ctx->kr);
-	/* make available the avp list from transaction */
-	backup_list = set_avp_list( &t->user_avps );
-	/* set default send address to the saved value */
-	backup_si = bind_address;
-	bind_address =
-		t->nr_of_outgoings ? TM_BRANCH( t, 0).request.dst.send_sock : NULL;
 
 	async_status = ASYNC_DONE; /* assume default status as done */
 	/* call the resume function in order to read and handle data */
@@ -196,6 +223,89 @@ route:
 	if (async_status == ASYNC_DONE_CLOSE_FD && valid_async_fd(fd))
 		close(fd);
 
+	async_run_request_route( ctx, &faked_req);
+
+	/* no need for the context anymore */
+	if (ctx->resume_route)
+		shm_free(ctx->resume_route);
+	shm_free(ctx);
+
+	async_free_processing_ctx();
+
+restore:
+	async_leave_request( t, &faked_req, &env);
+
+	return 0;
+}
+
+/* Switches the worker to the environment of a suspended reply */
+void async_enter_reply(async_tm_ctx *ctx, struct async_rpl_env *env)
+{
+	struct cell *t = ctx->t;
+
+	/* enviroment setting */
+	current_processing_ctx = ctx->msg_ctx;
+	env->t = get_t();
+
+	/* make available the avp list from transaction */
+	env->avps = set_avp_list( &t->user_avps );
+
+	/* fake transaction */
+	set_t( t );
+
+	env->msg_status = ctx->reply->REPLY_STATUS;
+	/* avoid double lookup of our branch, just get it from ctx */
+	env->uac = &TM_BRANCH( t, ctx->branch);
+	LM_DBG("org. status uas=%d, uac[%d]=%d local=%d is_invite=%d)\n",
+		t->uas.status, ctx->branch, env->uac->last_received,
+		is_local(t), is_invite(t));
+	env->last_uac_status = env->uac->last_received;
+
+	_tm_branch_index = ctx->branch;
+}
+
+/* Reverts async_enter_reply() */
+void async_leave_reply(struct async_rpl_env *env)
+{
+	/* restore original environment */
+	set_t(env->t);
+	/* restore original avp list */
+	set_avp_list( env->avps );
+
+	current_processing_ctx = NULL;
+}
+
+/* applies over the @dst flags only the changes done from @old to @new */
+#define pass_flag_changes(_dst, _old, _new) \
+	(_dst) = ((_dst) & ~((_old)^(_new))) | ((_new) & ((_old)^(_new)))
+
+/* Runs the routes still to be run for a suspended reply: the resume route and,
+ * if postponed, the global onreply route */
+enum async_rpl_action async_run_reply_routes(async_tm_ctx *ctx,
+													struct async_rpl_env *env)
+{
+	enum async_rpl_action action = ASYNC_RPL_PROCESS;
+	struct usr_avp *avps = NULL, **bk_avps = NULL;
+	struct sip_msg *reply = ctx->reply;
+	struct cell *t = ctx->t;
+	unsigned int flags, br_flags;
+	int route, rc, pass_flags;
+
+	/* With async(), the flags changed by the resume route are not passed to the
+	 * transaction. But if the global onreply route is run here too, its flags
+	 * must get there, as when run by reply_received() */
+	pass_flags = ctx->async.group || ctx->global_onreply;
+	if (pass_flags) {
+		/* maybe changed by other replies in the meantime */
+		if (t->uas.request)
+			reply->flags = t->uas.request->flags;
+		setb0flags( reply, env->uac->br_flags);
+	}
+	flags = reply->flags;
+	br_flags = getb0flags( reply );
+
+	async_suspended_reply = NULL;
+
 	/* run the resume_route (some type as the original one) */
 	if (!ref_script_route_check_and_update(ctx->resume_route)) {
 		LM_ERR("resume route [%s] not present in cfg anymore\n",
@@ -204,50 +314,99 @@ route:
 		swap_route_type(route, ctx->route_type);
 		if (ctx->parent_ctx_set)
 			profiling_set_ctx(&ctx->parent_ctx);
-		run_resume_route( ctx->resume_route, &faked_req, 1);
+		/* do not run any post script callback, we are a reply */
+		run_resume_route( ctx->resume_route, reply, 0);
 		set_route_type(route);
 	}
 
-	/* no need for the context anymore */
-	if (ctx->resume_route)
-		shm_free(ctx->resume_route);
-	shm_free(ctx);
+	if (async_suspended_reply) {
+		/* suspended again by the resume route, so it is up to the new context
+		 * to take care of whatever is left to be done for this reply */
+		async_suspended_reply->global_onreply = ctx->global_onreply;
+		action = ASYNC_RPL_SUSPENDED;
+	} else if (ctx->global_onreply &&
+	ref_script_route_check_and_update(t->on_reply)) {
+		/* same AVPs as when run by reply_received() */
+		if (!onreply_avp_mode)
+			bk_avps = set_avp_list( &avps );
 
-	/* free also the processing ctx if still set
-	 * NOTE: it may become null if inside the run_resume_route
-	 * another async jump was made (and context attached again
-	 * to transaction) */
-	if (current_processing_ctx) {
-		context_destroy(CONTEXT_GLOBAL, current_processing_ctx);
-		pkg_free(current_processing_ctx);
+		swap_route_type(route, ONREPLY_ROUTE);
+		rc = run_top_route(sroutes->onreply[t->on_reply->idx], reply);
+		set_route_type(route);
+
+		if (!onreply_avp_mode) {
+			set_avp_list( bk_avps );
+			destroy_avp_list( &avps );
+		}
+
+		if (async_suspended_reply) {
+			action = ASYNC_RPL_SUSPENDED;
+		} else if ((rc & ACT_FL_DROP) && reply->REPLY_STATUS < 200) {
+			LM_DBG("dropping provisional reply %d\n", reply->REPLY_STATUS);
+			return ASYNC_RPL_DROP;
+		}
 	}
 
-restore:
-	/* restore original environment */
-	set_t(backup_t);
-	set_cancelled_t(backup_cancelled_t);
-	set_e2eack_t(backup_e2eack_t);
-	/* restore original avp list */
-	set_avp_list( backup_list );
-	bind_address = backup_si;
+	/* a group takes the flags from transaction when resuming, see above */
+	if (action == ASYNC_RPL_SUSPENDED && async_suspended_reply->async.group)
+		pass_flags = 1;
 
-	free_faked_req( &faked_req, t);
-	set_global_context(NULL);
+	if (pass_flags) {
+		pass_flag_changes( env->uac->br_flags, br_flags, getb0flags(reply));
+		if (t->uas.request)
+			pass_flag_changes( t->uas.request->flags, flags, reply->flags);
+	}
 
-	return 0;
-}	
+	return action;
+}
+
+/* Finishes the processing of a suspended reply, after running its routes, and
+ * frees the reply. If @onreply_avp_mode is set, the replies must be locked;
+ * they are not locked anymore when returning */
+void async_finish_reply(async_tm_ctx *ctx, struct async_rpl_env *env,
+												enum async_rpl_action action)
+{
+	struct cell *t = ctx->t;
+
+	if (action == ASYNC_RPL_PROCESS) {
+		/* DO TM suspended actions to decide if we need to relay */
+		if (!onreply_avp_mode)
+			/* if we haven't locked above to run route under lock,
+			 * lock things now as we process the reply */
+			LOCK_REPLIES(t);
+
+		process_reply_and_timer(t, ctx->branch, env->msg_status, ctx->reply,
+			env->last_uac_status, env->uac);
+	} else if (onreply_avp_mode) {
+		UNLOCK_REPLIES(t);
+	}
+
+	/* if suspended again, the transaction is still referenced by the reply */
+	if (action != ASYNC_RPL_SUSPENDED)
+		t_unref(ctx->reply);
+
+	_tm_branch_index = 0;
+
+	/* cleanup any PKG lumps that we might have added in the resume route */
+	del_notflaged_lumps( &(ctx->reply->add_rm), LUMPFLAG_SHMEM );
+	del_notflaged_lumps( &(ctx->reply->body_lumps), LUMPFLAG_SHMEM );
+	del_nonshm_lump_rpl( &(ctx->reply->reply_lump) );
+
+
+	/* we need to cleaup the clone that we made
+	 * any internal callsback might try to do extra parsing which will
+	 * allocate pkg mem - free that now if outside our memory zone */
+	clean_msg_clone(ctx->reply,ctx->reply,ctx->reply+ctx->reply_length);
+	/* and free the message */
+	free_cloned_msg(ctx->reply);
+}
 
 int t_resume_async_reply(int fd, void*param, int was_timeout)
 {
 	async_tm_ctx *ctx = (async_tm_ctx *)param;
-	struct cell *backup_t;
-	struct usr_avp **backup_list;
+	struct async_rpl_env env;
 	struct cell *t= ctx->t;
-	int route;
-	int msg_status;
-	int last_uac_status;
-	int branch;
-	struct ua_client *reply_uac;
+	enum async_rpl_action action;
 
 	if (valid_async_fd(fd))
 		LM_DBG("resuming reply on fd %d, transaction %p \n", fd, t);
@@ -255,28 +414,7 @@ int t_resume_async_reply(int fd, void*param, int was_timeout)
 		LM_DBG("resuming reply without a fd, transaction %p \n", t);
 
 
-
-	/* enviroment setting */
-	current_processing_ctx = ctx->msg_ctx;
-	backup_t = get_t();
-
-	/* make available the avp list from transaction */
-	backup_list = set_avp_list( &t->user_avps );
-
-	/* avoid double lookup of our branch, just get it from ctx */
-	branch=ctx->branch;
-
-	/* fake transaction */
-	set_t( t );
-
-	msg_status=ctx->reply->REPLY_STATUS;
-	reply_uac=&TM_BRANCH( t, branch);
-	LM_DBG("org. status uas=%d, uac[%d]=%d local=%d is_invite=%d)\n",
-		t->uas.status, branch, reply_uac->last_received,
-		is_local(t), is_invite(t));
-	last_uac_status=reply_uac->last_received;
-
-	_tm_branch_index = branch;
+	async_enter_reply( ctx, &env);
 
 	async_status = ASYNC_DONE; /* assume default status as done */
 
@@ -345,63 +483,20 @@ route:
 	if (async_status == ASYNC_DONE_CLOSE_FD && valid_async_fd(fd))
 		close(fd);
 
-	/* run the resume_route (some type as the original one) */
-	if (!ref_script_route_check_and_update(ctx->resume_route)) {
-		LM_ERR("resume route [%s] not present in cfg anymore\n",
-			ctx->resume_route->name.s);
-	} else {
-		swap_route_type(route, ctx->route_type);
-		if (ctx->parent_ctx_set)
-			profiling_set_ctx(&ctx->parent_ctx);
-		/* do not run any post script callback, we are a reply */
-		run_resume_route( ctx->resume_route, ctx->reply, 0);
-		set_route_type(route);
-	}
+	action = async_run_reply_routes( ctx, &env);
 
-	/* DO TM suspended actions to decide if we need to relay */
-	if (!onreply_avp_mode)
-		/* if we haven't locked above to run route under lock,
-		 * lock things now as we process the reply */
-		LOCK_REPLIES(t);
+	async_finish_reply( ctx, &env, action);
 
-	process_reply_and_timer(t,branch,msg_status,ctx->reply,last_uac_status,reply_uac);
-
-	t_unref(ctx->reply);
-
-	_tm_branch_index = 0;
-
-	/* cleanup any PKG lumps that we might have added in the resume route */
-	del_notflaged_lumps( &(ctx->reply->add_rm), LUMPFLAG_SHMEM );
-	del_notflaged_lumps( &(ctx->reply->body_lumps), LUMPFLAG_SHMEM );
-	del_nonshm_lump_rpl( &(ctx->reply->reply_lump) );
-
-
-	/* we need to cleaup the clone that we made
-	 * any internal callsback might try to do extra parsing which will
-	 * allocate pkg mem - free that now if outside our memory zone */
-	clean_msg_clone(ctx->reply,ctx->reply,ctx->reply+ctx->reply_length);
-	/* and free the message and context */
-	free_cloned_msg(ctx->reply);
+	/* no need for the context anymore */
 	if (ctx->resume_route)
 		shm_free(ctx->resume_route);
 	shm_free(ctx);
 
-	/* free also the processing ctx if still set
-	 * NOTE: it may become null if inside the run_resume_route
-	 * another async jump was made (and context attached again
-	 * to transaction) */
-	if (current_processing_ctx) {
-		context_destroy(CONTEXT_GLOBAL, current_processing_ctx);
-		pkg_free(current_processing_ctx);
-	}
+	async_free_processing_ctx();
 
 restore:
-	/* restore original environment */
-	set_t(backup_t);
-	/* restore original avp list */
-	set_avp_list( backup_list );
+	async_leave_reply( &env);
 
-	current_processing_ctx = NULL;
 	return 0;
 }	
 
@@ -411,6 +506,11 @@ int t_resume_async(int fd, void *param, int was_timeout)
 {
 	async_tm_ctx *ctx = (async_tm_ctx *)param;
 	int rc;
+
+	/* part of an async_group() ? Only the generic async context may be
+	 * accessed here, see launch() with functions not using a fd */
+	if (ctx->async.group)
+		return t_resume_async_group( fd, param, was_timeout);
 
 	if (current_processing_ctx) {
 		LM_CRIT("BUG - a context is already set (%p), overwriting it...\n",
@@ -433,6 +533,45 @@ int t_resume_async(int fd, void *param, int was_timeout)
 	profiling_proc_exit( LEVEL_SIP, "async-cfg resume handler", rc );
 
 	return rc;
+}
+
+
+/* Saves the profiling context to be continued by the resume route */
+void async_save_profiling_ctx(async_tm_ctx *ctx)
+{
+	ctx->parent_ctx_set = profiling_get_ctx(&ctx->parent_ctx);
+	if (ctx->parent_ctx_set) {
+		struct timespec ts;
+		int have_sys = 0;
+		int have_steady = 0;
+		if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+			ctx->parent_ctx.start_system_ns = ((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec;
+			have_sys = 1;
+		}
+		if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+			ctx->parent_ctx.start_steady_ns = ((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec;
+			have_steady = 1;
+		}
+		if (have_sys && have_steady)
+			ctx->parent_ctx.has_start_time = 1;
+	}
+}
+
+/* Saves the environment of the request to be suspended and detaches it from
+ * the current worker */
+void async_save_request(async_tm_ctx *ctx, struct cell *t)
+{
+	ctx->msg_ctx = current_processing_ctx;
+	ctx->t = t;
+	ctx->kr = get_kr();
+
+	ctx->cancelled_t = get_cancelled_t();
+	ctx->e2eack_t = get_e2eack_t();
+
+	set_global_context(NULL);
+	set_t(T_UNDEFINED);
+	reset_cancelled_t();
+	reset_e2eack_t();
 }
 
 
@@ -483,22 +622,7 @@ int t_handle_async(struct sip_msg *msg, struct action* a,
 
 	memset(ctx,0,sizeof(async_tm_ctx));
 	ctx->async.timeout_s = timeout;
-	ctx->parent_ctx_set = profiling_get_ctx(&ctx->parent_ctx);
-	if (ctx->parent_ctx_set) {
-		struct timespec ts;
-		int have_sys = 0;
-		int have_steady = 0;
-		if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
-			ctx->parent_ctx.start_system_ns = ((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec;
-			have_sys = 1;
-		}
-		if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-			ctx->parent_ctx.start_steady_ns = ((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec;
-			have_steady = 1;
-		}
-		if (have_sys && have_steady)
-			ctx->parent_ctx.has_start_time = 1;
-	}
+	async_save_profiling_ctx( ctx );
 
 	async_status = ASYNC_NO_IO; /*assume default status "no IO done" */
 	return_code = ((const acmd_export_t*)(a->elem[0].u.data_const))->function(msg,
@@ -601,17 +725,9 @@ async:
 		}
 	}
 
-	ctx->msg_ctx = current_processing_ctx;
-	ctx->t = t;
-	ctx->kr = get_kr();
-
-	ctx->cancelled_t = get_cancelled_t();
-	ctx->e2eack_t = get_e2eack_t();
-
-	set_global_context(NULL);
-	set_t(T_UNDEFINED);
-	reset_cancelled_t();
-	reset_e2eack_t();
+	async_save_request( ctx, t );
+	if (ctx->reply)
+		async_suspended_reply = ctx;
 
 	/* done, break the script */
 	return 0;

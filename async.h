@@ -66,6 +66,11 @@ typedef struct _async_ctx {
 	 *  - on output: an updated timeout, if any, as processed by the module
 	 *  Default: 0 (no timeout) */
 	unsigned int timeout_s;
+
+	/* The async_group() this operation belongs to. Always NULL for the
+	 * async() and launch() operations. For internal use only, the modules
+	 * must not touch it */
+	struct _async_group *group;
 } async_ctx;
 
 #define ASYNC_SET_RESUME_F(_ctx, _resume_f) \
@@ -120,6 +125,36 @@ extern async_script_resume_function *async_script_resume_f;
 /* Registers the start and resume functions for the script async ops */
 int register_async_script_handlers(async_script_start_function *f1,
 											async_script_resume_function *f2);
+
+/* Function to handle an async_group() statement.
+   Input: the sip message, the list of async functions to be started
+          (AMODULE_T), possibly preceded by the functions preparing them
+          (CMD_T), the resume route and the timeout, in seconds, for the whole
+          group (0 if none).
+   Output: 0 if the group was handled (suspended or already completed) and
+          the script execution must be terminated.
+          -1 if there is nothing to be resumed (a retransmission).
+ */
+typedef int (async_group_start_function)
+	(struct sip_msg *msg, struct action *cmds,
+	struct script_route_ref *resume_route, unsigned int timeout);
+
+extern async_group_start_function *async_group_start_f;
+
+/* Registers the start function for async_group(); the resuming is done via
+ * the function registered with register_async_script_handlers() */
+int register_async_group_handler(async_group_start_function *f);
+
+/* Checks (at script parsing time) if the given functions may be used together
+ * in an async_group(). Returns 0 if ok, or -1 with the reason */
+int async_group_check(struct action *cmds, str *reason);
+
+/* Tells if a regular (not async) function may be used in an async_group(), in
+ * order to prepare the async function following it */
+int async_group_is_setup(const char *name);
+
+/* Tells if the return code of an async function stands for a failure */
+int async_group_is_failure(const char *name, int rc);
 
 /* async related functions to be used by the
  * functions exported by modules

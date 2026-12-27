@@ -200,7 +200,7 @@ void free_action_list( struct action *a)
 	if (a==NULL)
 		return;
 
-	if (a->type==ASYNC_T || a->type==LAUNCH_T)
+	if (a->type==ASYNC_T || a->type==LAUNCH_T || a->type==ASYNC_GROUP_T)
 		/* unref the resume route */
 		unref_script_route
 			( (struct script_route_ref*)(a->elem[1].u.data) );
@@ -680,8 +680,25 @@ int is_mod_func_used(struct action *a, const char *name, int param_no)
 int is_mod_async_func_used(struct action *a, const char *name, int param_no)
 {
 	const acmd_export_t *acmd;
+	struct action *it;
 
 	for (; a; a=a->next) {
+		if (a->type==ASYNC_GROUP_T) {
+			/* a list of functions, none of them having sub-blocks */
+			for (it=(struct action *)a->elem[0].u.data; it; it=it->next) {
+				if (it->type != AMODULE_T)
+					continue;
+				acmd = (const acmd_export_t *)it->elem[0].u.data_const;
+				if (strcasecmp(acmd->name, name)==0 && (param_no==-1 ||
+				(it->elem[param_no].type != NOSUBTYPE &&
+				it->elem[param_no].type != NULLV_ST))) {
+					LM_DBG("function %s found to be used in script\n",name);
+					return 1;
+				}
+			}
+			continue;
+		}
+
 		if (a->type==ASYNC_T || a->type==LAUNCH_T) {
 			acmd = ((struct action *)(a->elem[0].u.data))->elem[0].u.data_const;
 

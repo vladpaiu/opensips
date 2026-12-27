@@ -1141,6 +1141,29 @@ int do_action(struct action* a, struct sip_msg* msg)
 			}
 			ret = 0;
 			break;
+		case ASYNC_GROUP_T:
+			/* first param - an ACTIONS_ST with a list of AMODULE_T, possibly
+			 *               preceded by the CMD_T preparing them
+			 * second param - a ROUTE_REF_ST pointing to resume route
+			 * third param - an optional NUMBER_ST with a timeout */
+			if (async_group_start_f==NULL || a->elem[0].type!=ACTIONS_ST ||
+			a->elem[0].u.data==NULL || a->elem[1].type!=ROUTE_REF_ST) {
+				LM_ALERT("BUG in async_group expression "
+				         "(is the 'tm' module loaded?)\n");
+			} else {
+				script_trace("async_group", "async_group", msg,
+					a->file, a->line);
+
+				ret = async_group_start_f(msg,
+					(struct action *)a->elem[0].u.data,
+					(struct script_route_ref*)a->elem[1].u.data,
+					(unsigned int)a->elem[2].u.number);
+				if (ret>=0)
+					action_flags |= ACT_FL_TBCONT;
+			}
+			/* always the end of the current route, exactly like async() */
+			ret = 0;
+			break;
 		case LAUNCH_T:
 			/* first param - an ACTIONS_ST containing an ACMD_ST
 			 * second param - an optional ROUTE_REF_ST pointing to an end route */
